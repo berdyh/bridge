@@ -14,3 +14,5 @@ export * from "./layer.js";
 export * from "./reliable.js";
 export * from "./words.js";
 export * from "./enroll-link.js";
+export * from "./blob.js";
+export * from "./blob-transfer.js";
