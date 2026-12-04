@@ -5,7 +5,7 @@ import { escapeControlChars, isPluginId, type JsonRpcMessage } from "@berdyh/bri
 import type { AgentSessionBroker } from "../acp/contracts.js";
 import { removeBound } from "../install/remove-bound.js";
 import { compareSemver } from "../install/semver.js";
-import { type ConsentedGrant, type ConsentOptions, type ConsentStore, type GrantItem, type GrantSurface, type InstalledPlugin, type InstallOptions, type PermissionSummary, type PluginHost, grantWidened, installAnswerProblem } from "./contracts.js";
+import { type ConsentedGrant, type ConsentOptions, type ConsentStore, type GrantItem, type GrantSurface, type InstalledPlugin, type InstallOptions, type PermissionSummary, type PluginBlobBroker, type PluginHost, grantWidened, installAnswerProblem } from "./contracts.js";
 import { auditFilesOf as realAuditFilesOf } from "../audit/index.js";
 import { type AppPaths, assertAppFolderName } from "../paths.js";
 import { type BoundConsentStore, createConsentStore, diffSurfaces, surfaceOf, surfaceSha256Of } from "./consent.js";
@@ -213,6 +213,7 @@ export function createPluginHost(options: PluginHostOptions): PluginHostWithGran
   const installed = new Map<string, InstalledPlugin[]>();
   const processes = new Map<string, ManagedPlugin>();
   const brokers = new Map<string, AgentSessionBroker>();
+  const blobBrokers = new Map<string, PluginBlobBroker>();
   const sinks = new Set<(id: string, message: JsonRpcMessage) => void>();
   let loaded = false;
   let queue = Promise.resolve();
@@ -242,7 +243,7 @@ export function createPluginHost(options: PluginHostOptions): PluginHostWithGran
     }
   }
   function attach(plugin: InstalledPlugin): ManagedPlugin {
-    const process = new ManagedPlugin(plugin, { ...options, pathBoundary: placeOf(plugin).boundary, broker: () => brokers.get(plugin.manifest.app), grantOf: (id) => id === plugin.manifest.id ? grantRead(id) : Promise.resolve(undefined) });
+    const process = new ManagedPlugin(plugin, { ...options, pathBoundary: placeOf(plugin).boundary, broker: () => brokers.get(plugin.manifest.app), blobs: () => blobBrokers.get(plugin.manifest.app), grantOf: (id) => id === plugin.manifest.id ? grantRead(id) : Promise.resolve(undefined) });
     process.onNotification((message) => { for (const sink of sinks) sink(plugin.manifest.id, message); });
     processes.set(plugin.manifest.id, process);
     return process;
@@ -364,6 +365,17 @@ export function createPluginHost(options: PluginHostOptions): PluginHostWithGran
   const api: PluginHostWithGrants = {
     router,
     setBroker(appId, broker) { brokers.set(appId, broker); },
+    setBlobs(appId, blobs) { blobBrokers.set(appId, blobs); },
+    blobReceiver(appId, pluginId) {
+      const process = processes.get(pluginId);
+      // Only a plugin of this app, in the process that said so: a crash or a restart takes the receiver away.
+      if (!process || process.installed.manifest.app !== appId || !process.receivesBlobs) return undefined;
+      return {
+        dataDir: process.installed.dataDir,
+        offer: (params) => process.blobOffer(params),
+        received: (params) => process.blobReceived(params),
+      };
+    },
     async install(source, consent, installOptions: InstallOptions = {}) {
       // A contradiction in who answers is refused before anything is read.
       if (installOptions.terminal === true && installOptions.nonInteractive === true) throw new Error(installAnswerProblem(installOptions, undefined)!);

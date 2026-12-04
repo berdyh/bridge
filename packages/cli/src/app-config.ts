@@ -12,6 +12,7 @@ import {
 } from "@berdyh/bridge-runner";
 
 import { AGENT_NAMES, type AgentName } from "./agent.js";
+import { type AppBlobOverride, parseAppBlobOverride } from "./blob-policy.js";
 import type { CliDeps } from "./deps.js";
 import { appPathsOf } from "./paths.js";
 import { isInside } from "./self.js";
@@ -45,6 +46,8 @@ export interface AppPolicyOverride {
   models?: string[];
   /** A budget ceiling for this app's contained sessions; it can only lower the machine's. */
   sessionBudget?: SessionBudgetCeiling;
+  /** Blob settings for this app; they can only narrow the machine's (`effectiveBlobSettings`). */
+  blobs?: AppBlobOverride;
 }
 
 export interface AppConfig {
@@ -124,6 +127,10 @@ export function parseAppConfig(parsed: unknown, file: string): AppConfig {
           }
           if (Object.keys(budget).length > 0) policy.sessionBudget = budget;
         }
+      }
+      if (p.blobs !== undefined) {
+        const blobs = parseAppBlobOverride(p.blobs, ignore);
+        if (blobs) policy.blobs = blobs;
       }
       if (Object.keys(policy).length > 0) out.policy = policy;
     }

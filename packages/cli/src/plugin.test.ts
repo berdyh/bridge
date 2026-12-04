@@ -291,7 +291,7 @@ function fakeHost(): FakeHost {
       if (consent && !(await consent.confirm(summary(false)))) throw new Error("Revoking was not confirmed");
       fake.revokes.push(id);
     },
-    start: async () => {}, stopAll: async () => {}, setBroker: () => {},
+    start: async () => {}, stopAll: async () => {}, setBroker: () => {}, setBlobs: () => {}, blobReceiver: () => undefined,
     router: undefined as never,
   };
   return fake;

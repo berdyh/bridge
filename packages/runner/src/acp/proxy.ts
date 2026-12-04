@@ -15,6 +15,7 @@ import {
   type AuditFrameContext,
   type AuditLog,
   type AuditTrigger,
+  type BlobChannelLink,
   type BrokeredSession,
   type BrowserChannel,
   ContainmentRefused,
@@ -98,6 +99,8 @@ interface ChannelState {
   peer: RpcPeer;
   caller: ExtensionCaller;
   sessions: Map<string, Session>;
+  /** This channel's blob transfers, when the proxy has a `BlobChannelHost`. */
+  blobs?: BlobChannelLink;
   /** Sessions whose agent is still starting: a channel that closes meanwhile kills them. */
   starting: Set<Session>;
   /** Spawns still inside `adapter.spawn()`: a channel that closes meanwhile aborts them. */
@@ -1132,6 +1135,7 @@ export function createAcpProxy(options: AcpProxyBuildOptions): AcpProxy {
   }
 
   function handleBrowserNotification(state: ChannelState, method: string, params: unknown): void {
+    if (state.blobs?.handle(method, params)) return;
     if (method.startsWith("_")) {
       if (extensions?.handles(method)) extensions.notify(state.caller, method, params);
       return;
@@ -1149,6 +1153,7 @@ export function createAcpProxy(options: AcpProxyBuildOptions): AcpProxy {
     state.closed = true;
     channels.delete(state.channel.channelId);
     state.unsubscribe?.();
+    state.blobs?.close();
     log("info", "channel closed", { channelId: state.channel.channelId, reason });
     for (const controller of [...state.spawning]) controller.abort();
     for (const session of [...state.sessions.values(), ...state.starting]) void killSession(session);
@@ -1400,6 +1405,13 @@ export function createAcpProxy(options: AcpProxyBuildOptions): AcpProxy {
         onRequest: (method, params) => handleBrowserRequest(state, method, params),
         onNotification: (method, params) => handleBrowserNotification(state, method, params),
       });
+      if (options.blobs) {
+        try {
+          state.blobs = options.blobs.attach(state.caller, (method, params) => { if (!state.closed) state.peer.notify(method, params); });
+        } catch (error) {
+          log("warn", "blob attach failed", { error: (error as Error).message });
+        }
+      }
       channel.onClose((reason) => closeChannel(state, reason ?? "closed"));
       if (extensions) {
         try {

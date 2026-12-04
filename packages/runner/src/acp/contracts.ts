@@ -766,7 +766,25 @@ export interface AcpProxyOptions {
   extensions?: ExtensionRouter;
   /** Used when `session/new` gives no usable cwd. */
   defaultCwd: string;
+  /** Blobs between this app's browsers and its plugins (`createBlobService`). Absent: `_bridge/blob/` notifications are dropped. */
+  blobs?: BlobChannelHost;
   log?: (level: "debug" | "info" | "warn" | "error", message: string, fields?: Record<string, unknown>) => void;
+}
+
+/**
+ * Where the proxy hands blob notifications (`_bridge/blob/*`, see `blob.ts` in bridge-protocol). The proxy attaches
+ * every channel it serves and passes each browser notification to the link first; `notify` sends one into that
+ * channel. Blob methods are notifications only, so they never touch the request ids of the browser's ACP connection.
+ */
+export interface BlobChannelHost {
+  attach(caller: ExtensionCaller, notify: (method: string, params: Record<string, unknown>) => void): BlobChannelLink;
+}
+
+export interface BlobChannelLink {
+  /** True when the notification was a blob message (consumed, valid or not). */
+  handle(method: string, params: unknown): boolean;
+  /** The channel closed: its transfers end with `closed`. */
+  close(): void;
 }
 
 /**
@@ -777,7 +795,8 @@ export interface AcpProxyOptions {
  *    to the browser unless `LocalPolicy` answers first;
  *  - requests to change the permission mode or enable bypass are rejected;
  *  - `session/cancel` is forwarded; a closed channel kills its agents;
- *  - `_<pluginId>/...` goes to the `ExtensionRouter`.
+ *  - `_<pluginId>/...` goes to the `ExtensionRouter`;
+ *  - `_bridge/blob/...` notifications go to the `BlobChannelHost`.
  */
 export interface AcpProxy {
   readonly appId: string;

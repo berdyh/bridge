@@ -6,9 +6,9 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ConfinedBroker, ConfinedExecution, SessionEndReason, SessionEvent, SessionQuiescence } from "@berdyh/bridge-protocol";
+import type { BlobFailureReason, BlobSendResult, ConfinedBroker, ConfinedExecution, SessionEndReason, SessionEvent, SessionQuiescence } from "@berdyh/bridge-protocol";
 
-export type { SessionEndReason, SessionEvent, SessionQuiescence };
+export type { BlobFailureReason, BlobSendResult, SessionEndReason, SessionEvent, SessionQuiescence };
 export { SESSION_END_REASONS, isContainedRequest } from "@berdyh/bridge-protocol";
 
 /** Who is calling a plugin method. The host has already checked `appId` against the manifest's `app`. */
@@ -150,6 +150,46 @@ export interface PluginLogger {
   error: LogFn;
 }
 
+/** A blob a browser offers to this plugin. `name` and `type` are the page's: display text, never a path. */
+export interface IncomingBlob {
+  readonly blobId: string;
+  readonly name: string;
+  readonly type?: string;
+  readonly size: number;
+  /** The enrolled browser that sends it. */
+  readonly caller: PluginCaller;
+}
+
+/** A blob that arrived whole. The file at `path` (in `<dataDir>/blobs/`) is the plugin's: move it, read it, delete it. */
+export interface ReceivedBlob extends IncomingBlob {
+  readonly path: string;
+}
+
+export interface BlobReceiver {
+  /** Decides on an offer before any content moves. Absent: every offer within the runner's limits is accepted. */
+  accept?(offer: IncomingBlob): boolean | Promise<boolean>;
+  /** Called once per blob, after every chunk is stored and checked. */
+  received(blob: ReceivedBlob): void | Promise<void>;
+}
+
+/**
+ * Files between this plugin and the app's page, end-to-end encrypted, over a direct WebRTC connection when both
+ * sides can make one and through the relay otherwise. The runner's local policy (`blobs` in `policy.json`) may turn
+ * them off or lower the size limit; a plugin cannot widen either.
+ */
+export interface PluginBlobs {
+  /**
+   * Offers a file in `dataDir` (absolute, or relative to it) to the enrolled browser `to` (pass the `caller` a
+   * method handler received). Resolves when the page has stored every chunk, or with why not: `closed` when that
+   * browser has no channel open, `declined` when the page or the runner's policy refuses, `too_large`, `timeout`,
+   * `io_error` and the rest of `BlobFailureReason`. Rejects (-32602) for a path outside `dataDir`, a symbolic link
+   * on the way, or something that is not a regular file.
+   */
+  send(to: PluginCaller, file: { path: string; name?: string; type?: string }): Promise<BlobSendResult>;
+  /** Takes blobs pages send to this plugin. Until it is called, the runner refuses them (`no_receiver`). Calling again replaces the receiver. */
+  receive(receiver: BlobReceiver): void;
+}
+
 /** A localhost HTTP server for the plugin's own UI. */
 export interface LocalUiServer {
   /** `http://127.0.0.1:<port>`. */
@@ -170,6 +210,8 @@ export interface PluginContext {
   registerMethod(name: string, handler: MethodHandler): void;
   /** Asks the runner for an agent session. Rejects if the manifest does not list `request.agent`. */
   startAgentSession(request: AgentSessionRequest): Promise<AgentSession>;
+  /** Files to and from the app's page. */
+  readonly blobs: PluginBlobs;
   readonly localUi: {
     /**
      * Binds 127.0.0.1 on a free port (`port: "auto"`; the manifest must declare

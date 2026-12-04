@@ -2,9 +2,22 @@ import { Console } from "node:console";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer } from "node:http";
 import type { Readable, Writable } from "node:stream";
-import { PLUGIN_RPC, SESSION_END_REASONS, isSessionQuiescence, parseExtensionMethod, validatePluginManifest, type PluginManifest, type SessionEndReason, type SessionEvent, type SessionQuiescence } from "@berdyh/bridge-protocol";
-import type { AgentSession, MethodHandler, PluginContext, PluginLogger, PluginSetup } from "./contracts.js";
+import { PLUGIN_RPC, SESSION_END_REASONS, isSessionQuiescence, parseExtensionMethod, validatePluginManifest, type BlobSendResult, type PluginManifest, type SessionEndReason, type SessionEvent, type SessionQuiescence } from "@berdyh/bridge-protocol";
+import type { AgentSession, BlobReceiver, IncomingBlob, MethodHandler, PluginContext, PluginLogger, PluginSetup, ReceivedBlob } from "./contracts.js";
 import { RpcPeer, rpcError } from "./rpc.js";
+
+/** The host's `plugin/blobOffer` or `plugin/blobReceived` params, rebuilt from the known fields only; undefined if malformed. */
+function incomingBlobOf(raw: unknown, withPath: boolean): IncomingBlob | ReceivedBlob | undefined {
+  const p = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+  const caller = p?.caller && typeof p.caller === "object" ? p.caller as Record<string, unknown> : undefined;
+  if (!p || !caller || typeof p.blobId !== "string" || typeof p.name !== "string" || !Number.isSafeInteger(p.size) || (p.size as number) < 0 ||
+    (p.type !== undefined && typeof p.type !== "string") || typeof caller.appId !== "string" || typeof caller.browserKeyId !== "string" ||
+    (withPath && typeof p.path !== "string")) return undefined;
+  return Object.freeze({
+    blobId: p.blobId, name: p.name, size: p.size as number, ...(p.type !== undefined ? { type: p.type as string } : {}),
+    caller: Object.freeze({ appId: caller.appId, browserKeyId: caller.browserKeyId }), ...(withPath ? { path: p.path as string } : {}),
+  });
+}
 
 /** Injectable streams for embedded plugins and tests; definePlugin uses stdio. */
 export interface PluginRuntimeOptions {
@@ -42,6 +55,7 @@ export async function runPlugin(setup: PluginSetup, options: PluginRuntimeOption
   const earlyQuiescence = new Map<string, SessionQuiescence>();
   let starting = 0;
   let disconnected = false;
+  let blobReceiver: BlobReceiver | undefined;
   const log = Object.fromEntries(["debug", "info", "warn", "error"].map((level) => [level,
     (message: string, fields?: Record<string, unknown>) => {
       // Logging must never throw: after the host disconnects, `finally { log.info() }` would turn into a rejection.
@@ -158,6 +172,21 @@ export async function runPlugin(setup: PluginSetup, options: PluginRuntimeOption
       };
       return session;
     },
+    blobs: {
+      async send(to, file) {
+        if (!to || to.appId !== manifest.app) throw rpcError("Browser belongs to another app", -32014);
+        if (!file || typeof file.path !== "string") throw rpcError("A file path is required", -32602);
+        return await peer.request(PLUGIN_RPC.blobSend, {
+          browserKeyId: to.browserKeyId, path: file.path,
+          ...(file.name !== undefined ? { name: file.name } : {}), ...(file.type !== undefined ? { type: file.type } : {}),
+        }, null) as BlobSendResult;
+      },
+      receive(next) {
+        if (!next || typeof next.received !== "function") throw new TypeError("A blob receiver needs a received function");
+        blobReceiver = next;
+        peer.notify(PLUGIN_RPC.blobReceive, { enabled: true });
+      },
+    },
     localUi: {
       async listen(handler) {
         if (!manifest.permissions.localUi) throw rpcError("Local UI not declared", -32012);
@@ -214,6 +243,16 @@ export async function runPlugin(setup: PluginSetup, options: PluginRuntimeOption
   };
   peer.onClose = () => { void close().finally(options.onDisconnect); };
   peer.onRequest = async (method, raw) => {
+    if (method === PLUGIN_RPC.blobOffer || method === PLUGIN_RPC.blobReceived) {
+      const blob = incomingBlobOf(raw, method === PLUGIN_RPC.blobReceived);
+      if (!blob) throw rpcError("Invalid blob", -32602);
+      if (blob.caller.appId !== manifest.app) throw rpcError("Caller belongs to another app", -32014);
+      const receiver = blobReceiver;
+      if (method === PLUGIN_RPC.blobOffer) return { accept: !!receiver && (!receiver.accept || (await receiver.accept(blob)) === true) };
+      if (!receiver) throw rpcError("No blob receiver", -32601);
+      await receiver.received(blob as ReceivedBlob);
+      return null;
+    }
     if (method !== PLUGIN_RPC.call) throw rpcError("Method not found", -32601);
     const p = raw as { method?: string; params?: unknown; callToken?: string; caller?: { appId: string; browserKeyId: string } } | null;
     if (!p || typeof p.method !== "string" || !p.caller || typeof p.caller.browserKeyId !== "string") throw rpcError("Invalid call", -32602);
