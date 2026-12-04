@@ -5,7 +5,9 @@
  * stdio (`PLUGIN_RPC` in bridge-protocol). Network and extra fs permissions are
  * declared and shown to the user but NOT enforced yet; the env/path sandbox is.
  */
-import type { JsonRpcMessage, PluginManifest, Unsubscribe } from "@berdyh/bridge-protocol";
+import type {
+  BlobSendResult, JsonRpcMessage, PluginBlobOfferParams, PluginBlobReceivedParams, PluginBlobSendParams, PluginManifest, Unsubscribe,
+} from "@berdyh/bridge-protocol";
 
 import type { AgentSessionBroker, ExtensionRouter } from "../acp/contracts.js";
 import type { AppPaths } from "../paths.js";
@@ -241,4 +243,33 @@ export interface PluginHost {
   readonly router: ExtensionRouter;
   /** Sets where `host/startAgentSession` requests go. */
   setBroker(appId: string, broker: AgentSessionBroker): void;
+  /** Sets where `host/blobSend` requests of `appId`'s plugins go. Without one they resolve `declined`. */
+  setBlobs(appId: string, blobs: PluginBlobBroker): void;
+  /**
+   * The receiving side of `pluginId` for blobs from `appId`'s browsers: undefined unless it is an installed plugin
+   * of that app, running, that called `blobs.receive()` (`host/blobReceive`).
+   */
+  blobReceiver(appId: string, pluginId: string): PluginBlobReceiver | undefined;
+}
+
+/** A plugin's `host/blobSend`, checked (`validatePluginBlobSendParams`), with the plugin it came from. */
+export interface PluginBlobSendRequest extends PluginBlobSendParams {
+  pluginId: string;
+  /** The plugin's data folder: `path` must lie inside it. */
+  dataDir: string;
+}
+
+/** Sends a plugin's file to a browser (the runner's `createBlobService`). Throws `BlobPathError` for a path it refuses. */
+export interface PluginBlobBroker {
+  send(request: PluginBlobSendRequest): Promise<BlobSendResult>;
+}
+
+/** What the blob service asks of a receiving plugin. */
+export interface PluginBlobReceiver {
+  /** Received blobs are written under `<dataDir>/blobs/`. */
+  readonly dataDir: string;
+  /** `plugin/blobOffer`: true when the plugin takes it. */
+  offer(params: PluginBlobOfferParams): Promise<boolean>;
+  /** `plugin/blobReceived`. */
+  received(params: PluginBlobReceivedParams): Promise<void>;
 }

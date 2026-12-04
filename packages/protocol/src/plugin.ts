@@ -355,6 +355,13 @@ export function isPluginManifest(v: unknown): v is PluginManifest {
  *    session ends for any `SessionEndReason`.
  *  - host -> plugin notification `host/sessionQuiescence`: cleanup evidence independently of
  *    the logical ended event, including a cleanup timeout while process termination is hung.
+ *  - plugin -> host request `host/blobSend`: params `PluginBlobSendParams` (a file in the plugin's data
+ *    folder, for one enrolled browser of its app), result `BlobSendResult` once the transfer ended.
+ *  - plugin -> host notification `host/blobReceive`: params `{enabled: boolean}`; until `enabled: true` the
+ *    runner refuses every blob a browser offers to this plugin (`no_receiver`).
+ *  - host -> plugin request `plugin/blobOffer`: params `PluginBlobOfferParams`, result `{accept: boolean}`.
+ *  - host -> plugin request `plugin/blobReceived`: params `PluginBlobReceivedParams`, after every chunk of an
+ *    accepted blob is stored in `<dataDir>/blobs/`.
  */
 export const PLUGIN_RPC = {
   call: "plugin/call",
@@ -364,6 +371,10 @@ export const PLUGIN_RPC = {
   sessionUpdate: "host/sessionUpdate",
   sessionEnded: "host/sessionEnded",
   sessionQuiescence: "host/sessionQuiescence",
+  blobSend: "host/blobSend",
+  blobReceive: "host/blobReceive",
+  blobOffer: "plugin/blobOffer",
+  blobReceived: "plugin/blobReceived",
 } as const;
 
 /** Params of `plugin/call`. `method` is the full `_<pluginId>/<name>` ACP extension method. */

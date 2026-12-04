@@ -1,0 +1,6 @@
+{
+  "id": "blobplug",
+  "app": "blob-app",
+  "entry": "plugin.mjs",
+  "permissions": {}
+}

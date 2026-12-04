@@ -6,6 +6,7 @@ export * from "./acp/proxy.js";
 export * from "./acp/streams.js";
 export * from "./agent/index.js";
 export * from "./audit/index.js";
+export * from "./blobs/index.js";
 export * from "./contracts.js";
 export * from "./doctor.js";
 export * from "./e2ee/index.js";

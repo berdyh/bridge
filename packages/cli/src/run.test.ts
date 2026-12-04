@@ -457,6 +457,8 @@ describe("plugin startup", () => {
       stopAll: async () => void stopped++,
       router: { handles: () => false, request: async () => null, notify: () => {}, subscribe: () => () => {} },
       setBroker: () => {},
+      setBlobs: () => {},
+      blobReceiver: () => undefined,
     };
     const handle = await start(h, [a], { pluginHost, adapters: [fakeAdapter().adapter] });
     expect(started).toEqual(["app-a"]);
@@ -1351,6 +1353,8 @@ describe("the start-up sweep and the runner lock", () => {
       stopAll: async () => {},
       router: { handles: () => false, request: async () => null, notify: () => {}, subscribe: () => () => {} },
       setBroker: () => {},
+      setBlobs: () => {},
+      blobReceiver: () => undefined,
     };
     await start(h, [a], { pluginHost, adapters: [fakeAdapter().adapter] });
     expect(sweptWhenPluginsStarted).toBe(true);
@@ -1504,6 +1508,8 @@ describe("the start-up sweep and the runner lock", () => {
       stopAll: async () => void (duringStopAll = present()),
       router: { handles: () => false, request: async () => null, notify: () => {}, subscribe: () => () => {} },
       setBroker: () => {},
+      setBlobs: () => {},
+      blobReceiver: () => undefined,
     };
     const abort = new AbortController();
     const done = runRun(["--no-e2ee"], runnerDeps(h, { signal: abort.signal, pluginHost, adapters: [fakeAdapter().adapter] }));
@@ -1597,6 +1603,8 @@ describe("what the policy is given for a contained plugin session", () => {
       stopAll: async () => {},
       router: { handles: () => false, request: async () => null, notify: () => {}, subscribe: () => () => {} },
       setBroker: () => {},
+      setBlobs: () => {},
+      blobReceiver: () => undefined,
     };
     await start(h, [a], { pluginHost, adapters: [fakeAdapter().adapter] });
     const { policy } = builtPolicy();
@@ -1664,6 +1672,8 @@ describe("a contained plugin session through the runner's proxy", () => {
       stopAll: async () => {},
       router: { handles: () => false, request: async () => null, notify: () => {}, subscribe: () => () => {} },
       setBroker: (appId, broker) => void brokers.set(appId, broker),
+      setBlobs: () => {},
+      blobReceiver: () => undefined,
     };
     const surface = {
       items: [
@@ -1845,6 +1855,8 @@ describe("a local app: an app with no link", () => {
       stopAll: async () => {},
       router: { handles: () => true, request: async () => "plugin answered", notify: () => {}, subscribe: () => () => {} },
       setBroker: (id, broker) => void brokers.set(id, broker),
+      setBlobs: () => {},
+      blobReceiver: () => undefined,
     };
     const surface = { items: [{ kind: "mcpServer" as const, value: JSON.stringify(ITEM) }, { kind: "headlessTool" as const, value: TOOL }] };
     const request = (): runner.AgentSessionBrokerRequest => ({

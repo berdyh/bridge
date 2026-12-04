@@ -13,8 +13,15 @@
 import type { ClientApp, ClientConnection, RequestPermissionRequest, RequestPermissionResponse, Stream } from "@agentclientprotocol/sdk";
 import type {
   AckFrame,
+  BlobFailureReason,
+  BlobProgress,
+  BlobSink,
+  BlobVia,
   BridgeDiscovery,
   ChannelLayer,
+  OutgoingBlob,
+  RtcIceServer,
+  RtcPeerConnectionFactory,
   ControlBody,
   EnrollLink,
   HandshakeIO,
@@ -190,9 +197,62 @@ export interface BridgeClientOptions {
   /** `false` forces the plaintext layer (tests only; real runners refuse it). Default: E2EE. */
   e2ee?: boolean;
   label?: string;
+  /** Blobs to and from the app's plugins (`BridgeClient.blobs`). */
+  blobs?: BlobClientOptions;
   /** Test seams. */
   fetch?: typeof fetch;
   webSocket?: typeof WebSocket;
+}
+
+export interface BlobClientOptions {
+  /**
+   * STUN and TURN servers for this page's side of a peer connection. Pass the app's own: a TURN server here is what
+   * makes a direct path work across strict NATs (it relays only ciphertext). Default none: host candidates only.
+   */
+  iceServers?: RtcIceServer[];
+  /**
+   * The peer connection: default the page's `RTCPeerConnection`. `false` keeps every blob on the relay. A headless
+   * client in Node passes one (for example `node-datachannel/polyfill`'s).
+   */
+  rtc?: RtcPeerConnectionFactory | false;
+  /** The largest blob this page accepts. Default 2 GiB; at most `BLOB_LIMITS.maxBytes`. */
+  maxBytes?: number;
+}
+
+/** A blob a plugin offers to this page. `name` and `type` are the plugin's: display text only. */
+export interface ClientBlobOffer {
+  readonly runnerId: string;
+  readonly blobId: string;
+  readonly pluginId: string;
+  readonly name: string;
+  readonly type?: string;
+  readonly size: number;
+  /**
+   * Takes the blob, into `sink` or, by default, into memory as a `Blob` (`result.blob`). Resolves when the transfer
+   * ends; never rejects. For large blobs pass a sink (for example over a file handle) instead of holding it all.
+   */
+  accept(options?: { sink?: BlobSink; onProgress?: (progress: BlobProgress) => void }): Promise<ClientBlobResult>;
+  reject(): void;
+  cancel(): void;
+}
+
+export type ClientBlobResult =
+  | { ok: true; via: BlobVia; size: number; blob?: Blob }
+  | { ok: false; reason: BlobFailureReason };
+
+/**
+ * Files between this page and a plugin of the app on the runner, end-to-end encrypted, over a direct WebRTC data
+ * channel when both sides can open one, and through the relay otherwise. They ride the channel to that runner, so a
+ * channel must be open (`channel()`, `stream()` or `acp()`).
+ */
+export interface ClientBlobs {
+  /**
+   * Offers `data` to plugin `pluginId`. `name` defaults to the `File`'s name, then `"file"`. With no open channel to
+   * the runner, `result` resolves `closed` at once; a plugin that takes no blobs answers `no_receiver`.
+   */
+  send(pluginId: string, data: Blob, options?: { name?: string; type?: string; runnerId?: string; onProgress?: (progress: BlobProgress) => void }): OutgoingBlob;
+  /** Offers from plugins. With no handler subscribed, every offer is declined. */
+  onOffer(handler: (offer: ClientBlobOffer) => void): Unsubscribe;
 }
 
 /** Options of `BridgeClient.enroll`. */
@@ -342,5 +402,7 @@ export interface BridgeClient {
   acp(app: ClientApp, runnerId?: string): Promise<ClientConnection>;
   /** A plugin's local UI URL, delivered inside the channel as `_bridge/localUi`. */
   onLocalUi(handler: (params: LocalUiParams) => void): Unsubscribe;
+  /** Files to and from the app's plugins. */
+  readonly blobs: ClientBlobs;
   close(): void;
 }

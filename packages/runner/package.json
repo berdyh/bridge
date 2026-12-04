@@ -31,9 +31,12 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.8.0",
+    "@anthropic-ai/sandbox-runtime": "0.0.81",
     "@berdyh/bridge-crypto": "workspace:*",
     "@berdyh/bridge-pairing": "workspace:*",
-    "@berdyh/bridge-protocol": "workspace:*",
-    "@anthropic-ai/sandbox-runtime": "0.0.81"
+    "@berdyh/bridge-protocol": "workspace:*"
+  },
+  "optionalDependencies": {
+    "node-datachannel": "0.33.6"
   }
 }

@@ -78,6 +78,9 @@ run the old version's `bridge uninstall`, then `bridge setup <url>`. Details:
 
 - The browser is an ACP client, the runner is an ACP proxy, and the agent is an ACP
   agent. Plugins add `_`-prefixed ACP methods. There is no side protocol.
+- Files move between the page and a plugin as blobs: sealed per blob inside the encrypted
+  channel, peer to peer over a WebRTC data channel when both sides can open one, and through
+  the relay otherwise ([section 10.5](docs/ARCHITECTURE.md#105-blobs-files-between-a-page-and-a-plugin)).
 - The runner dials out to each app server (`bridge connect`). Nothing listens on the
   user's machine for the hosted page, except a plugin's optional loopback UI.
 - The server kit's core exposes an `HttpHost` (a fetch handler) and the interfaces
@@ -165,7 +168,10 @@ What the runner writes, and where. `bridge doctor --paths` prints the full list 
   [Operate the runner](docs/guides/operate-the-runner.md#token-write-back).
 - **The network.** The runner dials out to each app's server only. At `bridge doctor` and when
   `bridge run` starts it also asks the npm registry for the newest `@berdyh/bridge` version (one small
-  request, 3 seconds at most, never installs; off with `BRIDGE_UPDATE_CHECK=0`).
+  request, 3 seconds at most, never installs; off with `BRIDGE_UPDATE_CHECK=0`). While a blob moves
+  between a page and a plugin, the runner may also open a WebRTC connection with that enrolled browser,
+  directly; it contacts a STUN or TURN server only if `blobs.iceServers` in `policy.json` names one, and
+  `blobs.p2p: false` keeps every transfer on the relay.
 
 ## Security model, in short
 
@@ -189,6 +195,10 @@ What the runner writes, and where. `bridge doctor --paths` prints the full list 
 - **Plugins** run as separate processes with a stripped environment and their own
   HOME and data dir. Declared network hosts and extra filesystem paths are shown to the
   user but are **not yet enforced**.
+- **Blobs** never let a page name a path: a plugin sends regular files from its own data
+  folder, and a page's file lands in the receiving plugin's `blobs/` folder after the plugin
+  said yes. Each blob has its own key, sent inside the encrypted channel, so neither the relay
+  nor a TURN server sees the content.
 - **Revocation** works per browser on the runner (`bridge browsers revoke`) and per
   device on the app server (the device API closes the runner's socket).
 

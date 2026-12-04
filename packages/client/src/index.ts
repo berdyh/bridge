@@ -2,6 +2,7 @@ export * from "./contracts.js";
 export * from "./transport.js";
 export * from "./client.js";
 export * from "./channel.js";
+export * from "./blobs.js";
 export * from "./e2ee/index.js";
 export * from "./setup.js";
 export * from "./status.js";

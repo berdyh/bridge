@@ -1,10 +1,12 @@
 import type { AnyMessage, Stream } from "@agentclientprotocol/sdk";
+import { blobCrypto } from "@berdyh/bridge-crypto";
 import {
-  createPlainLayer, isBase64Url, LOCAL_UI_METHOD, PROTOCOL_RANGE, selectProtocolVersion, validateDiscovery,
-  type HandshakeIO, type JsonRpcMessage, type LocalUiParams, type MessageStream, type PresenceBody,
+  BLOB_LIMITS, createBlobEndpoint, createPlainLayer, isBase64Url, isBlobName, LOCAL_UI_METHOD, PROTOCOL_RANGE, selectProtocolVersion, validateDiscovery,
+  type BlobEndpoint, type HandshakeIO, type JsonRpcMessage, type LocalUiParams, type MessageStream, type OutgoingBlob, type PresenceBody,
 } from "@berdyh/bridge-protocol";
 
-import type { BridgeClient, BridgeClientOptions, BridgeStatus, ClientE2eeContext, KeyStore } from "./contracts.js";
+import { blobSourceOf, memoryBlobSink, nativeRtc } from "./blobs.js";
+import type { BridgeClient, BridgeClientOptions, BridgeStatus, ClientBlobOffer, ClientE2eeContext, KeyStore } from "./contracts.js";
 import { createChannel } from "./channel.js";
 import { enroll, wrapClientLayer } from "./e2ee/index.js";
 import { events } from "./events.js";
@@ -93,6 +95,37 @@ export async function connectBridge(options: BridgeClientOptions): Promise<Bridg
   const untrusted = new Set<string>();
   const forgetting = new Map<string, Promise<void>>();
   const localUi = events<LocalUiParams>();
+  // Blobs ride the channel to each runner: one endpoint per open channel, ended with it.
+  const blobOffers = events<ClientBlobOffer>();
+  let blobOfferHandlers = 0;
+  const blobEndpoints = new Map<string, BlobEndpoint>();
+  const blobRtc = options.blobs?.rtc === false ? undefined : (options.blobs?.rtc ?? nativeRtc());
+  const blobMaxBytes = Math.min(options.blobs?.maxBytes ?? 2 * 1024 ** 3, BLOB_LIMITS.maxBytes);
+  const blobEndpointFor = (target: string, opened: MessageStream<JsonRpcMessage>): BlobEndpoint => createBlobEndpoint({
+    send: (method, params) => {
+      const sent = opened.send({ jsonrpc: "2.0", method, params });
+      if (sent) void sent.catch(() => undefined);
+    },
+    crypto: blobCrypto,
+    ...(blobRtc ? { rtc: blobRtc, iceServers: options.blobs?.iceServers ?? [] } : {}),
+    maxBytes: blobMaxBytes,
+    onOffer(offer) {
+      if (blobOfferHandlers === 0) return offer.reject("declined");
+      blobOffers.emit({
+        runnerId: target, blobId: offer.blobId, pluginId: offer.pluginId, name: offer.name, size: offer.size,
+        ...(offer.type !== undefined ? { type: offer.type } : {}),
+        async accept(choice) {
+          const memory = choice?.sink ? undefined : memoryBlobSink(offer.type);
+          const outcome = await offer.accept(choice?.sink ?? memory!, choice?.onProgress);
+          if (!outcome.ok) return outcome;
+          const blob = memory?.blob();
+          return blob ? { ...outcome, blob } : outcome;
+        },
+        reject: () => offer.reject("declined"),
+        cancel: () => offer.cancel(),
+      });
+    },
+  });
   let closed = false;
   let operation = 0;
   let enrolling = false;
@@ -187,11 +220,17 @@ export async function connectBridge(options: BridgeClientOptions): Promise<Bridg
     active.get(target)?.close("superseded");
     const plain = createPlainLayer();
     const wrapped = wrapClientLayer(plain, context(target));
+    let blobs: BlobEndpoint | undefined;
     const opened = createChannel(transport, target, options.e2ee === false ? plain : wrapped, (message) => {
       if (message.method === LOCAL_UI_METHOD && !("id" in message) && validLocalUi(message.params)) localUi.emit(message.params);
+      else if (typeof message.method === "string" && !("id" in message)) blobs?.handle(message.method, message.params);
     });
+    blobs = blobEndpointFor(target, opened);
+    blobEndpoints.set(target, blobs);
     active.set(target, opened);
     opened.onClose((reason) => {
+      blobs?.close();
+      if (blobEndpoints.get(target) === blobs) blobEndpoints.delete(target);
       if (active.get(target) === opened) active.delete(target);
       if (reason === "not_trusted") {
         untrusted.add(target);
@@ -261,6 +300,24 @@ export async function connectBridge(options: BridgeClientOptions): Promise<Bridg
     channel, stream,
     acp: async (app, runnerId) => app.connect(await stream(runnerId)),
     onLocalUi: localUi.on,
+    blobs: {
+      send(pluginId, data, sendOptions): OutgoingBlob {
+        let endpoint: BlobEndpoint | undefined;
+        try { endpoint = blobEndpoints.get(chooseRunner(sendOptions?.runnerId)); } catch { endpoint = undefined; }
+        const fileName = (data as { name?: unknown }).name;
+        const name = sendOptions?.name ?? (isBlobName(fileName) ? fileName : "file");
+        const type = sendOptions?.type ?? (data.type ? data.type : undefined);
+        if (!endpoint) return { blobId: "", result: Promise.resolve({ ok: false, reason: "closed" }), cancel() {} };
+        return endpoint.send({ pluginId, name, ...(type !== undefined ? { type } : {}) }, blobSourceOf(data), sendOptions?.onProgress);
+      },
+      onOffer(handler) {
+        if (closed) return () => {};
+        blobOfferHandlers++;
+        const off = blobOffers.on(handler);
+        let on = true;
+        return () => { if (on) { on = false; blobOfferHandlers--; off(); } };
+      },
+    },
     close() {
       if (closed) return;
       closed = true;
@@ -270,7 +327,8 @@ export async function connectBridge(options: BridgeClientOptions): Promise<Bridg
       transport.close();
       offPresence(); offState();
       ++statusRevision;
-      runnersChanged.clear(); statusChanged.clear(); scoped.clear(); localUi.clear();
+      runnersChanged.clear(); statusChanged.clear(); scoped.clear(); localUi.clear(); blobOffers.clear();
+      blobOfferHandlers = 0;
     },
   };
 }
@@ -283,7 +341,8 @@ function toAcpStream(source: MessageStream<JsonRpcMessage>): Stream {
   const readable = new ReadableStream<AnyMessage>({
     start(controller) {
       offMessage = source.onMessage((message) => {
-        if (!ended && message.method !== LOCAL_UI_METHOD) controller.enqueue(message as AnyMessage);
+        // The runner's own notifications are the client's, not the ACP connection's.
+        if (!ended && message.method !== LOCAL_UI_METHOD && !isBlobNotification(message)) controller.enqueue(message as AnyMessage);
       });
       offClose = source.onClose(() => {
         if (ended) return;
@@ -300,6 +359,10 @@ function toAcpStream(source: MessageStream<JsonRpcMessage>): Stream {
     abort: () => source.close(),
   });
   return { readable, writable };
+}
+
+function isBlobNotification(message: JsonRpcMessage): boolean {
+  return typeof message.method === "string" && message.method.startsWith("_bridge/blob/") && !("id" in message);
 }
 
 function validLocalUi(value: unknown): value is LocalUiParams {

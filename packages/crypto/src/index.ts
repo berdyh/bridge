@@ -5,3 +5,4 @@ export * from "./spake2.js";
 export * from "./keys.js";
 export * from "./channel.js";
 export * from "./frame.js";
+export * from "./blob.js";

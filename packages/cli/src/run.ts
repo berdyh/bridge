@@ -8,9 +8,12 @@ import {
   APP_DIR_LEVELS,
   acceptEnrollment,
   auditFilesOf,
+  closeRunnerRtc,
   createAcpProxy,
   createAuditLog,
+  createBlobService,
   createLocalPolicy,
+  loadRunnerRtc,
   redirectedComponent,
   removeBound,
   resolveProtectedDir,
@@ -33,6 +36,7 @@ import {
 
 import { parse } from "./args.js";
 import { type AppPolicyOverride, appConfigOf, effectivePolicyOf, orderAdapters } from "./app-config.js";
+import { type MachineBlobPolicy, effectiveBlobSettings, validateMachineBlobPolicy } from "./blob-policy.js";
 import { createSessionLimiter } from "./caps.js";
 import { type AppRecord, type HostedAppRecord, isLocalApp, loadApps, printable, tokenKey } from "./config.js";
 import { pairingConfigFor, readRevokedMark } from "./connect.js";
@@ -148,9 +152,10 @@ const isTextList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x
  * loosely could widen what sessions may do). `pluginApprovals`, `models` and `sessionBudget` are checked by the
  * policy itself, which fails closed on a bad one and says so. A key the runner sets in code (`auditFailed`,
  * `agentModel`, the work-folder functions, `homedir`) and any unknown key is dropped with a warning, so a file can
- * neither supply nor override what the runner decides.
+ * neither supply nor override what the runner decides. `blobs` is not a session policy: it is checked strictly
+ * (`validateMachineBlobPolicy`) and returned on its own.
  */
-export function validateMachinePolicy(value: unknown, file: string): { policy: LocalPolicyConfig; warnings: string[] } {
+export function validateMachinePolicy(value: unknown, file: string): { policy: LocalPolicyConfig; warnings: string[]; blobs?: MachineBlobPolicy } {
   const bad = (what: string): never => {
     throw new Error(`${file} is not valid: ${what}`);
   };
@@ -160,6 +165,7 @@ export function validateMachinePolicy(value: unknown, file: string): { policy: L
   const policy: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(raw)) {
     if ((MACHINE_POLICY_KEYS as readonly string[]).includes(key)) policy[key] = entry;
+    else if (key === "blobs") continue;
     else if (RUNNER_SIDE_KEYS.includes(key)) warnings.push(`${file}: ${JSON.stringify(key)} is set by bridge, not by this file; ignored`);
     else warnings.push(`${file}: unknown key ${JSON.stringify(key)}; ignored`);
   }
@@ -167,11 +173,15 @@ export function validateMachinePolicy(value: unknown, file: string): { policy: L
   for (const key of ["agents", "allowedCwds", "allowedTools", "protectedPaths"]) {
     if (policy[key] !== undefined && !isTextList(policy[key])) bad(`"${key}" must be a list of strings`);
   }
-  return { policy: policy as LocalPolicyConfig, warnings };
+  let blobs: MachineBlobPolicy | undefined;
+  if (raw.blobs !== undefined) {
+    try { blobs = validateMachineBlobPolicy(raw.blobs); } catch (error) { bad(`"blobs" ${(error as Error).message}`); }
+  }
+  return { policy: policy as LocalPolicyConfig, warnings, ...(blobs ? { blobs } : {}) };
 }
 
 /** The machine policy: `<config>/bridge/policy.json`, `{}` when there is none. */
-export async function loadMachinePolicy(deps: CliDeps): Promise<{ policy: LocalPolicyConfig; warnings: string[] }> {
+export async function loadMachinePolicy(deps: CliDeps): Promise<{ policy: LocalPolicyConfig; warnings: string[]; blobs?: MachineBlobPolicy }> {
   const file = path.join(bridgeConfigDir(deps), "policy.json");
   let parsed: unknown;
   try {
@@ -710,12 +720,26 @@ async function serve(deps: CliDeps, held: HeldLocks, allApps: AppRecord[], optio
       for (const warning of built.warnings) log(app.appId)("warn", warning);
       policy = built.policy;
     }
+    // Blobs between this app's browsers and its plugins: the machine's `blobs` narrowed by the app's. WebRTC is loaded
+    // only when the settings allow peer connections; without it every transfer uses the relay.
+    const blobPolicy = effectiveBlobSettings(machine?.blobs, config.policy?.blobs);
+    for (const warning of blobPolicy.warnings) log(app.appId)("warn", warning);
+    const wantsRtc = blobPolicy.settings.enabled && blobPolicy.settings.p2p;
+    const blobs = createBlobService({
+      appId: app.appId,
+      settings: blobPolicy.settings,
+      rtc: wantsRtc ? await loadRunnerRtc((message, fields) => log(app.appId)("warn", message, fields)) : undefined,
+      receiverOf: (pluginId) => (pluginIds.has(pluginId) ? host.blobReceiver(app.appId, pluginId) : undefined),
+      log: log(app.appId),
+    });
+    host.setBlobs(app.appId, blobs);
     const proxy = createAcpProxy({
       appId: app.appId,
       adapters: limiter.wrapAdapters(orderAdapters(adapters, config.agent?.default)),
       policy,
       extensions: scopeExtensions(host.router, pluginIds),
       defaultCwd: deps.defaultCwd ?? appPaths.workDir,
+      blobs,
       log: log(app.appId),
       // Contained plugin sessions. The grant itself comes with the request (the plugin host reads it at each start); what
       // the proxy adds is where the session runs, the plugin's one audit log (the object `auditFailed` reads, so a log that
@@ -841,6 +865,8 @@ async function serve(deps: CliDeps, held: HeldLocks, allApps: AppRecord[], optio
           try {
             // The plugin children are detached process groups: always stop them.
             await host.stopAll();
+            // Once a peer connection has existed, WebRTC's threads keep the process alive until stopped.
+            await closeRunnerRtc().catch(() => undefined);
             // A clean exit leaves no status file; a stale one (dead pid) reads as "not running" anyway.
             await writing;
             await marking;

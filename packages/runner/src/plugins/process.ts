@@ -1,10 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { LOCAL_UI_METHOD, PLUGIN_RPC, isSessionQuiescence, parseExtensionMethod, type JsonRpcMessage, type SessionEndReason, type StartAgentSessionParams } from "@berdyh/bridge-protocol";
+import {
+  LOCAL_UI_METHOD, PLUGIN_RPC, isSessionQuiescence, parseExtensionMethod, validatePluginBlobSendParams,
+  type JsonRpcMessage, type PluginBlobOfferParams, type PluginBlobReceivedParams, type SessionEndReason, type StartAgentSessionParams,
+} from "@berdyh/bridge-protocol";
 import { PROXY_ERROR, type AgentSessionBroker, type BrokeredSession } from "../acp/contracts.js";
+import { BlobPathError } from "../blobs/files.js";
 import { buildAgentEnv, prepareRunDirs } from "../sandbox/index.js";
-import type { ConsentedGrant, InstalledPlugin, PluginProcess, PluginStatus } from "./contracts.js";
+import type { ConsentedGrant, InstalledPlugin, PluginBlobBroker, PluginProcess, PluginStatus } from "./contracts.js";
+
+/** How long a plugin has to answer a blob offer; the page is waiting. */
+const BLOB_OFFER_TIMEOUT_MS = 30_000;
 import { brokerRequestOf, parseStartParams, restrictBroker } from "./broker.js";
 import { RpcPeer, rpcError } from "./rpc.js";
 import { assertNoSymlinks } from "./package.js";
@@ -24,6 +31,8 @@ export interface ProcessOptions {
   /** Signal sender for process groups; injectable for tests. Defaults to process.kill. */
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
   broker(): AgentSessionBroker | undefined;
+  /** Where `host/blobSend` goes; undefined resolves every send `declined`. */
+  blobs?(): PluginBlobBroker | undefined;
   /**
    * The consent record of a plugin, read at each contained session start (`PluginHostWithGrants.grantOf`).
    * Absent, or resolving undefined, refuses a contained start with `consentMissing`.
@@ -46,8 +55,23 @@ export class ManagedPlugin implements PluginProcess {
   private listeners = new Set<(message: JsonRpcMessage) => void>();
   private callers = new Map<string, string>();
   private sessionCleanup: Promise<void> = Promise.resolve();
+  /** Set by the plugin's `host/blobReceive`; cleared when the process goes. */
+  private blobReceiving = false;
   constructor(readonly installed: InstalledPlugin, private options: ProcessOptions) { this.pluginId = installed.manifest.id; }
   get status(): PluginStatus { return this.installed.status; }
+  /** The running process said it takes blobs (`blobs.receive()`). */
+  get receivesBlobs(): boolean { return this.blobReceiving && this.status === "running" && !!this.peer; }
+  /** Asks the plugin about a blob a browser offers (`plugin/blobOffer`). False on anything but a plain yes. */
+  async blobOffer(params: PluginBlobOfferParams): Promise<boolean> {
+    if (!this.receivesBlobs || params.caller.appId !== this.installed.manifest.app) return false;
+    const answer = await this.peer!.request(PLUGIN_RPC.blobOffer, params, BLOB_OFFER_TIMEOUT_MS);
+    return !!answer && typeof answer === "object" && (answer as { accept?: unknown }).accept === true;
+  }
+  /** Hands the plugin a stored blob (`plugin/blobReceived`). */
+  async blobReceived(params: PluginBlobReceivedParams): Promise<void> {
+    if (!this.peer || this.status !== "running") throw rpcError("Plugin is not running");
+    await this.peer.request(PLUGIN_RPC.blobReceived, params, this.options.requestTimeoutMs ?? null);
+  }
   onNotification(handler: (message: JsonRpcMessage) => void): () => void {
     this.listeners.add(handler);
     return () => { this.listeners.delete(handler); };
@@ -179,6 +203,20 @@ export class ManagedPlugin implements PluginProcess {
     });
     peer.onRequest = async (method, raw) => {
       const p = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      if (method === PLUGIN_RPC.blobSend) {
+        const checked = validatePluginBlobSendParams(raw);
+        if (!checked.ok) throw rpcError(checked.errors.join("; "), -32602);
+        const blobs = this.options.blobs?.();
+        if (!blobs) return { ok: false, reason: "declined" };
+        // Not tracked with the broker operations: a stop must not wait for a long transfer. The runner holds the open
+        // file, so a transfer that has started finishes (or fails) on its own; only its result is lost with the process.
+        try {
+          return await blobs.send({ ...checked.value, pluginId: this.pluginId, dataDir: this.installed.dataDir });
+        } catch (error) {
+          if (error instanceof BlobPathError) throw rpcError(error.message, -32602);
+          throw error;
+        }
+      }
       if (method === PLUGIN_RPC.startAgentSession) {
         const logLocal = (level: string, message: string, fields?: Record<string, unknown>) => {
           try { this.options.log?.(this.pluginId, level, message, fields); } catch { /* Logging is optional. */ }
@@ -322,6 +360,8 @@ export class ManagedPlugin implements PluginProcess {
         }
         this.installed.localUiUrl = url.href;
         this.push({ jsonrpc: "2.0", method: LOCAL_UI_METHOD, params: { pluginId: this.pluginId, url: url.href } });
+      } else if (method === PLUGIN_RPC.blobReceive) {
+        this.blobReceiving = p.enabled === true;
       } else if (method === PLUGIN_RPC.log && typeof p.level === "string" && typeof p.message === "string") {
         try { this.options.log?.(this.pluginId, p.level, p.message, p.fields as Record<string, unknown> | undefined); } catch { /* Logging is optional. */ }
       } else if (parseExtensionMethod(method)?.pluginId === this.pluginId) {
@@ -339,6 +379,7 @@ export class ManagedPlugin implements PluginProcess {
     const onExit = (error?: Error) => {
       if (exited) return;
       exited = true;
+      this.blobReceiving = false;
       clearTimeout(startup);
       clearTimeout(this.healthyTimer);
       peer.close();
