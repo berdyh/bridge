@@ -684,6 +684,38 @@ state directory. A session whose directory is your home directory itself gets no
 all. Keep `bypass` off unless you understand it. A runner also caps sessions per channel and per
 app; sessions a plugin starts count toward the per-app cap.
 
+### Blobs
+
+Plugins and their app's page can exchange files ("blobs"). `blobs` in `policy.json` sets what
+they may do; every key is optional:
+
+```json
+{
+  "blobs": {
+    "enabled": true,
+    "p2p": true,
+    "maxBytes": 2147483648,
+    "iceServers": [{ "urls": "stun:stun.example:3478" }]
+  }
+}
+```
+
+- `enabled: false` refuses every blob in both directions.
+- `p2p: false` keeps every transfer on the relay: the runner then opens no WebRTC connection
+  with a browser. With `p2p` on, a transfer may connect the runner directly to the enrolled
+  browser, which then learns the machine's network addresses (its ICE candidates).
+- `maxBytes` is the largest blob in either direction (default 2 GiB, at most 16 GiB). A blob
+  that would leave less than 256 MiB free on disk is refused too.
+- `iceServers` are STUN or TURN servers for the runner's side (at most 8, `stun:`, `turn:` or
+  `turns:` URLs). None by default: the runner then gathers its own addresses only and contacts
+  no server it was not told about.
+
+A wrong value refuses the start. An app's `config.json` can set `policy.blobs.enabled: false`,
+`policy.blobs.p2p: false` or a lower `policy.blobs.maxBytes`, never more. A received blob lands
+in the plugin's data folder, `~/.local/share/<app>/bridge/plugin-data/<plugin>/blobs/`, until
+the plugin moves or deletes it. WebRTC comes from `node-datachannel`, installed with bridge
+(prebuilt, no install script); where it does not load, transfers use the relay.
+
 ## Heartbeat
 
 The runner, the client and the servers keep sockets alive with text frames. After 20 seconds

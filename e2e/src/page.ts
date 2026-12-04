@@ -1,4 +1,4 @@
-import { connectBridge, type BridgeClient, type BridgeStatus, type EnrolledRunner, type KeyStore } from "@berdyh/bridge-client";
+import { connectBridge, type BlobClientOptions, type BridgeClient, type BridgeStatus, type EnrolledRunner, type KeyStore } from "@berdyh/bridge-client";
 import { wordsOf } from "@berdyh/bridge-protocol";
 import WsWebSocket from "ws";
 import { vi } from "vitest";
@@ -28,7 +28,7 @@ export class HeadlessPage {
   ) {}
 
   /** Opens the page: connects, then records the first status and every change. */
-  static async open(app: AppDeployment, options: { keyStore?: KeyStore; token?: string; label?: string; e2ee?: boolean } = {}): Promise<HeadlessPage> {
+  static async open(app: AppDeployment, options: { keyStore?: KeyStore; token?: string; label?: string; e2ee?: boolean; blobs?: BlobClientOptions } = {}): Promise<HeadlessPage> {
     const keyStore = options.keyStore ?? memoryKeyStore();
     const bridge = await connectBridge({
       discoveryUrl: `${app.server.url}/.well-known/bridge.json`,
@@ -37,6 +37,7 @@ export class HeadlessPage {
       e2ee: options.e2ee ?? true,
       label: options.label ?? "e2e headless page",
       webSocket: originWebSocket(app.server.url),
+      ...(options.blobs ? { blobs: options.blobs } : {}),
     });
     const page = new HeadlessPage(bridge, keyStore);
     // Subscribe before the first read: a change between the two must not be lost.

@@ -532,11 +532,16 @@ holds:
 - `allowedCwds`: where sessions may start. With none configured, a session starts only in the
   app's own work folder.
 - `allowedTools`: tool names approved without asking.
+- `blobs`: files between pages and plugins (section 10.5): `enabled` (default true), `p2p` (WebRTC,
+  default true), `maxBytes` (default 2 GiB, at most 16 GiB) and `iceServers` (STUN/TURN for the runner's
+  side, default none). Checked strictly: a wrong value refuses the start.
 
 An app's `~/.config/<app>/bridge/config.json` can narrow this for that app and never widen it:
 `agents` are intersected, `mode` must be equal or stricter, `allowedCwds` entries must be
-admitted by the machine policy. The same file sets `agent.default` and `agent.model`. A browser
-that asks to change the permission mode is refused with -32010.
+admitted by the machine policy, `blobs.enabled` and `blobs.p2p` can only be turned off and
+`blobs.maxBytes` only lowered (ICE servers are the machine's alone). The same file sets
+`agent.default` and `agent.model`. A browser that asks to change the permission mode is refused
+with -32010.
 
 **Working directory.** `session/new` requires a `cwd`, but a page does not know the runner's
 paths. The runner honors a `cwd` only when it is an absolute path. Anything else (missing, `.`,
@@ -667,8 +672,8 @@ methods, and the id `bridge` is reserved.
   and a pinned `--integrity`. Archives with links, special files, path traversal or oversized
   contents are rejected.
 - The wire between host and plugin is newline-delimited JSON-RPC 2.0 over stdio. The SDK
-  (`definePlugin`) hides it and offers `registerMethod`, `startAgentSession`, `localUi.listen`,
-  `dataDir` and `log`.
+  (`definePlugin`) hides it and offers `registerMethod`, `startAgentSession`, `blobs` (section 10.5),
+  `localUi.listen`, `dataDir` and `log`.
 - A browser call to `_<id>/<name>` is routed only to a plugin installed for the browser's own
   app. Each call carries a private token so a session started on behalf of a browser names that
   browser.
@@ -705,6 +710,66 @@ the session secret are never written. The decision is `allow` (approved from the
 set), `reject` or `cancel` (refused), or `none` (the agent ran the tool without asking; the call
 is still recorded and counted). If a write to the audit log fails, the runner refuses to approve
 that plugin's tool calls until the runner restarts, rather than let a call go unrecorded.
+
+### 10.5 Blobs: files between a page and a plugin
+
+A plugin and its app's page can exchange files of any size up to a limit (2 GiB by default). The page
+never names a path on the machine: a plugin offers a file it owns, or receives one into its own data
+folder. The wire is `blob.ts` in bridge-protocol; one endpoint (`createBlobEndpoint`) runs on both
+sides of each channel.
+
+```
+ page                                    runner (proxy + blob service)                plugin
+  │ _bridge/blob/offer {key, size, p2p} ──► offer to plugin? ── plugin/blobOffer ──────► accept?
+  │ ◄── _bridge/blob/accept {p2p}                                                          │
+  │ ◄─► _bridge/blob/signal (SDP, ICE)        ─┐ all inside the E2EE channel               │
+  │ ═══ WebRTC data channel: sealed chunks ═══►│ (or `_bridge/blob/chunk` via the relay)   │
+  │ ◄── _bridge/blob/ack, _bridge/blob/done   ─┘                                           │
+  │                                          stored in <data>/blobs/<id> ─ plugin/blobReceived ─► (its file now)
+```
+
+- **Messages.** Every blob message is a notification in the reserved `_bridge/` namespace, never a
+  request, so it cannot collide with the ids of the page's ACP connection. The proxy hands them to the
+  blob service before anything else; the client SDK keeps them out of the ACP stream.
+- **Content encryption.** The sender draws a 32-byte AES-256-GCM key for that blob alone and sends it in
+  the offer, which travels inside the end-to-end encrypted channel. The file is cut into 64 KiB chunks;
+  the nonce of a chunk is its index (safe: the key is never reused), and the associated data binds the
+  blob id, the index and the chunk count. The receiver knows the count from the authenticated size and
+  needs every index in order, so chunks cannot be dropped, reordered, truncated or moved into another
+  blob. Neither the relay nor a TURN server sees plaintext.
+- **Two paths.** When both sides can open a WebRTC data channel (`p2p` in offer and accept), the sender
+  creates one and signals through the channel; the DTLS fingerprints in those descriptions arrive over the
+  authenticated channel, so the peer connection belongs to the enrolled browser and this runner. Chunks then
+  go peer to peer, acknowledged on the data channel. If it does not open within 10 seconds, or closes before
+  `done`, the sender continues through the relay as `_bridge/blob/chunk` notifications, from the receiver's
+  last acknowledgement; the receiver drops duplicates and re-acknowledges. Over the relay at most 8 sealed
+  chunks are unacknowledged (the relay and the browser cap a socket's queue at 4 MiB); over the data channel
+  at most 128 (8 MiB, what a receiver may have to buffer). A receiver holding more unprocessed chunks than
+  that ends the transfer as `invalid` rather than buffer for a sender that ignores the window. A transfer that
+  hears nothing for 60 seconds ends with `timeout`, and at most 4 transfers per channel and direction run at
+  once.
+- **WebRTC on the runner** is `node-datachannel` (libdatachannel), an optional dependency with prebuilt
+  binaries per platform and no install script. Where it does not load, blobs use the relay only. With no ICE
+  servers in the policy (the default), the runner gathers host candidates only and contacts no STUN or TURN
+  server; the page's side uses the servers the app gives the client (a TURN server there is what makes a
+  direct path work across strict NATs).
+- **A plugin sends** (`blobs.send(caller, {path})`, `host/blobSend`) a regular file inside its data folder
+  to an enrolled browser of its app, through that browser's newest open channel. The runner refuses a path
+  out of the folder, a symbolic link anywhere on the way (`O_NOFOLLOW` on the file itself), and anything that
+  is not a regular file, with -32602. A browser with no open channel answers `closed`.
+- **A plugin receives** only after it calls `blobs.receive()` (`host/blobReceive`); until then, and for a
+  plugin that is not installed for this app or not running, an offer is refused with `no_receiver`. The
+  runner asks the plugin first (`plugin/blobOffer`), then writes the chunks to `<data>/blobs/<id>.part`
+  (created exclusively, mode 0600, under a name the runner draws, never the page's name or blob id), syncs
+  and renames it on the last chunk, and hands the plugin the path (`plugin/blobReceived`). A failed
+  transfer removes the partial file. A blob that would leave less than 256 MiB free is refused
+  (`too_large`).
+- **Local policy.** `blobs` in `policy.json` (section 8.4) can turn blobs off, keep them on the relay, lower
+  the size limit or name ICE servers; an app's `config.json` can only narrow it.
+
+A started transfer belongs to the runner, not to the plugin process: if the plugin exits, the transfer
+finishes or fails on its own and only its result is lost. Failure reasons are the closed list in
+section 15.10.
 
 See [Write a plugin](guides/write-a-plugin.md) for the manifest, the SDK and the install
 commands.
@@ -889,6 +954,9 @@ Specific limits:
 | Token loss from concurrent refresh | One staged session per login file, write-back only on an unchanged base, retention of staged state when cleanup is unverified. |
 | `bridge://` links fired by any web page | The handler accepts two fixed URL shapes and runs only fixed commands. |
 | A runner that was revoked while offline | The relay completes the upgrade only to send the `revoked` verdict and close 4401; the runner parks and does not retry. |
+| Relay or TURN server reading a blob | Every chunk is sealed with a per-blob AES-256-GCM key that travels only inside the E2EE channel; on the data channel DTLS adds a layer bound to fingerprints exchanged over that channel. |
+| A page reading or writing files on the machine through blobs | The page never names a path. A plugin sends only regular files inside its own data folder (no links, no escapes); a page's blob is stored only in the receiving plugin's `blobs/` folder, under a runner-drawn name, after the plugin said yes. Size and free space are checked first. |
+| A peer connection to someone else | Offer, answer and candidates travel inside the authenticated channel; a forged data channel fails DTLS against the exchanged fingerprint, and its chunks would not open anyway. |
 
 Known limits, stated plainly:
 
@@ -903,6 +971,10 @@ Known limits, stated plainly:
 - Revocation at the identity provider alone reaches an open socket only at the next maximum-age
   reconnect; revoke through the device API to cut a runner off at once.
 - On macOS a descendant that leaves its process group can outlive the lease release.
+- A direct blob transfer tells the enrolled browser the machine's network addresses (its ICE candidates)
+  and lets the runner send connectivity checks to addresses the browser names, as any WebRTC peer does.
+  `blobs.p2p: false` keeps every transfer on the relay.
+- A blob a plugin has not removed stays in its `blobs/` folder; nothing ages it out.
 - Plaintext mode exists for local development only.
 
 ## 15. Wire contracts and error codes
@@ -981,7 +1053,9 @@ infrastructure failure in the verifier or store).
   and the session folder name carry. It is a correlation id, not a capability.
 - `session.quiescence` receipts: section 11.3.
 - Plugin RPC methods the SDK uses with the host: `host/startAgentSession`, `host/sessionUpdate`,
-  `host/sessionEnded`, `plugin/ready`, `plugin/call`, and the browser-facing `_bridge/localUi`.
+  `host/sessionEnded`, `plugin/ready`, `plugin/call`, the blob methods `host/blobSend`,
+  `host/blobReceive`, `plugin/blobOffer` and `plugin/blobReceived` (section 10.5), and the
+  browser-facing `_bridge/localUi`.
 
 ### 15.6 Client SDK states
 
@@ -1008,6 +1082,21 @@ The wire protocol version (`PROTOCOL_VERSION`, currently 1) is negotiated in the
 an inclusive range. A runner below the server's minimum gets `update_required`; a server below
 the runner's minimum yields `protocol_mismatch`. Package versions are exact-pinned by
 consumers.
+
+### 15.10 Blob messages
+
+- Notifications (`BLOB_METHOD`): `_bridge/blob/offer`, `accept`, `reject`, `signal`, `chunk`,
+  `ack`, `done`, `cancel`. Unknown fields are refused at every level (`validateBlobMessage`).
+- Failure reasons (`BlobFailureReason`, on `reject`, `cancel` and every result): `declined`,
+  `no_receiver`, `too_large`, `busy`, `cancelled`, `closed`, `timeout`, `invalid`, `integrity`,
+  `io_error`.
+- A result is `{ ok: true, via: "p2p" | "relay", size }` or `{ ok: false, reason }`; `via` is the
+  path that carried the last chunk.
+- Data-channel label `bridge-blob`; a data-channel message is the chunk index (32-bit big-endian)
+  and the sealed chunk; acknowledgements on it are the receiver's next index as decimal text.
+- Limits (`BLOB_LIMITS`): 64 KiB chunks, 16 GiB at most, 8 chunks in flight on the relay and 128
+  on the data channel, 10 s to open the data channel, 60 s idle, 4 transfers per channel and
+  direction.
 
 ## 16. Where to go next
 

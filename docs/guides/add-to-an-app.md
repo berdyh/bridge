@@ -192,7 +192,29 @@ bridge.onRunners((runners) => { /* PresenceBody[]: the runners the relay knows f
    A complete headless example is `e2e/src/page.ts`.
 3. **Plugin UI.** `bridge.onLocalUi(({ pluginId, url }) => ...)` delivers the URL a plugin
    serves on the user's machine. Offer an "Open local UI" link. The content never touches the relay.
-4. Call `bridge.close()` when the page is done.
+4. **Files.** `bridge.blobs` moves files between the page and one of your plugins (see
+   [Write a plugin](write-a-plugin.md#files-to-and-from-the-page)), over the channel opened in step 2:
+
+   ```ts
+   // Send a file the user picked; the plugin decides whether it takes it.
+   const sent = bridge.blobs.send("my-app.sync", input.files[0], { onProgress: ({ bytes, size }) => show(bytes / size) });
+   const result = await sent.result; // { ok: true, via: "p2p" | "relay", size } or { ok: false, reason }
+
+   // Take files a plugin offers. Without a handler, offers are declined.
+   bridge.blobs.onOffer(async (offer) => {
+     const outcome = await offer.accept(); // in memory as a Blob; pass { sink } for large files
+     if (outcome.ok && outcome.blob) download(outcome.blob, offer.name);
+   });
+   ```
+
+   Content is sealed per blob inside the encrypted channel. When the page and the runner can open
+   a WebRTC data channel the bytes go peer to peer; otherwise, or if that connection drops, they go
+   through the relay (at about 1 MiB per round trip). To make the direct path work across NATs, give
+   the client your own ICE servers, typically short-lived TURN credentials from your backend:
+   `connectBridge({ ..., blobs: { iceServers: [{ urls: "turn:turn.example:3478", username, credential }] } })`.
+   A TURN server relays only ciphertext. `blobs: { rtc: false }` keeps every transfer on the relay,
+   and `blobs.maxBytes` lowers what the page accepts (default 2 GiB).
+5. Call `bridge.close()` when the page is done.
 
 In Node the SDK needs an explicit `keyStore` (an object with `load`, `save`, `delete`)
 and, to look like a browser, a `webSocket` that sends an `Origin` header. The server refuses

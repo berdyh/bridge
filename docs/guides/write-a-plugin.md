@@ -111,6 +111,46 @@ definePlugin(async ({ registerMethod, startAgentSession, localUi, dataDir, log }
   `bridge.onLocalUi`. The content never touches the relay.
 - `dataDir` (`$PLUGIN_DATA`) is the plugin's own writable directory. `log` has `debug`,
   `info`, `warn` and `error`.
+- `blobs`: files to and from the app's page, below.
+
+### Files to and from the page
+
+`blobs` moves files of any size (up to the runner's limit, 2 GiB by default) between the plugin and
+the page, end-to-end encrypted, peer to peer over WebRTC when both sides can, through the relay
+otherwise. The page never names a path on the machine; the plugin decides what it sends and takes.
+
+```ts
+definePlugin(async ({ registerMethod, blobs, dataDir }) => {
+  // Take files the page sends. Without this call every offer is refused (`no_receiver`).
+  blobs.receive({
+    accept: (offer) => offer.size < 100 * 1024 * 1024 && offer.name.endsWith(".csv"),
+    async received(blob) {
+      // `blob.path` is in `<dataDir>/blobs/`, under a name the runner chose: it is yours now.
+      await rename(blob.path, path.join(dataDir, "imports", `${blob.blobId}.csv`));
+    },
+  });
+
+  // Offer a file back to the page that asked.
+  registerMethod("_my-app.sync/export", async (_params, caller) => {
+    const file = path.join(dataDir, "exports", "report.pdf");
+    const result = await blobs.send(caller, { path: file, type: "application/pdf" });
+    return result; // { ok: true, via: "p2p" | "relay", size } or { ok: false, reason }
+  });
+});
+```
+
+- `blobs.send(to, { path, name?, type? })`: `path` must be a regular file inside `dataDir` (absolute
+  or relative to it). A path out of the folder, a symbolic link anywhere on the way, a directory or a
+  FIFO rejects with -32602. `to` is a `caller` you received: the file goes to that browser's open
+  channel (`closed` when it has none). It resolves when the page has stored every chunk, or with the
+  reason it did not (`declined`, `too_large`, `timeout`, `io_error` and the rest of
+  `BlobFailureReason`).
+- `blobs.receive({ accept?, received })`: `accept` sees the offer (name, type, size, caller) before
+  any content moves; leave it out to take every offer within the runner's limits. `received` runs once
+  per blob, after every chunk was stored and checked. A blob the plugin does not move or delete stays
+  in `blobs/`.
+- The user's `policy.json` may turn blobs off, keep them on the relay or lower the size limit; the
+  plugin sees that only as `declined` or `too_large`.
 
 ## 3. Contained agent sessions
 

@@ -129,3 +129,9 @@ by `bridge setup` or `bridge protocol install` (Linux).
 `permissionPrompt({ mount, timeoutMs })` returns the handler for the agent's ACP permission requests. It calls `mount(view, answer)` to render the request (the strings come from the agent: show them as text) and resolves with the person's choice. Only the `allow_once` and `reject_once` options the agent offered can be selected. With no `mount`, an aborted request or a `timeoutMs` timeout, it denies.
 
 `defineElements()` registers two optional custom elements, `bridge-setup` (the status and enroll flow) and `bridge-permission` (a permission prompt). It does nothing outside a browser. Everything else in the page, such as sign-in, layout and copy, stays with the app.
+
+## Blobs
+
+`bridge.blobs` moves files between the page and a plugin of the app, over the open channel to a runner (`channel()`, `stream()` or `acp()` first). `blobs.send(pluginId, blob, { name?, type?, runnerId?, onProgress? })` offers a `Blob` or `File`; its `result` resolves `{ ok: true, via, size }` or `{ ok: false, reason }`. `blobs.onOffer(handler)` receives what plugins offer; `offer.accept()` keeps it in memory as a `Blob`, `offer.accept({ sink })` writes it elsewhere, and with no handler every offer is declined.
+
+Each blob is sealed with its own key inside the encrypted channel. The bytes go over a WebRTC data channel when the page and the runner can open one, through the relay otherwise. The `blobs` option of `connectBridge` takes the page's `iceServers` (give it the app's TURN server for strict NATs), `rtc` (a peer connection factory, or `false` for relay only; Node has none by default) and `maxBytes` (default 2 GiB).
